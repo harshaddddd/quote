@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FormaQuote — Self-Checks</title>
+  <link rel="stylesheet" href="./css/style.css">
+  <style>
+    .tests-page {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: var(--sp-3);
+      display: grid;
+      gap: var(--sp-2);
+    }
+    .tests-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--sp-2);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: var(--sp-2);
+    }
+    .tests-title {
+      margin: 0;
+      font-size: var(--fs-title);
+      font-weight: 600;
+    }
+    .tests-summary {
+      display: flex;
+      align-items: center;
+      gap: var(--sp-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .test-list {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .test-row {
+      display: grid;
+      grid-template-columns: 72px minmax(0, 1fr) minmax(0, 260px);
+      gap: var(--sp-2);
+      align-items: center;
+      padding: 10px var(--sp-2);
+      border-bottom: 1px solid var(--border);
+    }
+    .test-row:last-child {
+      border-bottom: none;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: var(--fs-body);
+    }
+    .badge-pass {
+      background: var(--ok-bg);
+      color: var(--ok);
+    }
+    .badge-fail {
+      background: var(--err-bg);
+      color: var(--err);
+    }
+    .test-name {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+    .test-detail {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text-muted);
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body>
+  <main class="tests-page">
+    <header class="tests-bar">
+      <h1 class="tests-title">Self-Checks</h1>
+      <div class="tests-summary">
+        <span id="summary-pill" class="status-pill">Running</span>
+        <button id="btn-rerun" type="button" class="btn-primary">Run checks</button>
+      </div>
+    </header>
+    <section id="test-results" class="test-list" aria-live="polite"></section>
+  </main>
+
+  <script type="module">
+    import {
+      roundRupee,
+      formatINR,
+      parseLengthFeet,
+      parseLengthExpression,
+      parseSizeInput,
+      computeItemQuantity,
+      computeItemRate,
+      computeItemAmount,
+      computeTotals,
+      computeProfitSummary,
+      auditQuotation,
+      amountInWordsINR,
+      parseNDJSONLine
+    } from "./js/calc.js";
+    import {
+      SCHEMA_VERSION,
+      escapeHtml,
+      normalizeQuotation
+    } from "./js/normalize.js";
+    import {
+      SaveQueue,
+      withActionLock,
+      ensureDefaultRoom,
+      createQuoteStore
+    } from "./js/store.js";
+    import { logError, getErrorLog, clearErrorLog } from "./js/errors.js";
+    import { renderDescription, parseCatalogPaste } from "./js/catalog.js";
+    import { buildWhatsAppSummary } from "./js/preview.js";
+    import { getDocSizeBytes, DOC_SIZE_WARN_BYTES } from "./js/db.js";
+
+    function assert(cond, msg) {
+      if (!cond) throw new Error(msg || "Assertion failed");
+    }
+
+    function assertEqual(actual, expected, label = "") {
+      if (actual !== expected) {
+        throw new Error(`${label ? label + ": " : ""}expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+      }
+    }
+
+    function assertClose(actual, expected, tol = 0.01, label = "") {
+      if (Math.abs(actual - expected) > tol) {
+        throw new Error(`${label ? label + ": " : ""}expected ~${expected}, got ${actual}`);
+      }
+    }
+
+    const TESTS = [
+      // 1–10: Unit & Size Parsing
+      ["Parse decimal feet 10.5", () => {
+        const r = parseLengthFeet("10.5");
+        assert(r.ok && r.feet === 10.5);
+      }],
+      ["Parse feet-inches 10'6\"", () => {
+        const r = parseLengthFeet("10'6\"");
+        assert(r.ok);
+        assertClose(r.feet, 10.5, 0.001);
+      }],
+      ["Parse feet-inches 10'6 without quote", () => {
+        const r = parseLengthFeet("10'6");
+        assert(r.ok);
+        assertClose(r.feet, 10.5, 0.001);
+      }],
+      ["Parse 10ft 6in", () => {
+        const r = parseLengthFeet("10ft 6in");
+        assert(r.ok);
+        assertClose(r.feet, 10.5, 0.001);
+      }],
+      ["Parse 3200mm to feet", () => {
+        const r = parseLengthFeet("3200mm");
+        assert(r.ok);
+        assertClose(r.feet, 3200 / 304.8, 0.005);
+      }],
+      ["Parse 320cm to feet", () => {
+        const r = parseLengthFeet("320cm");
+        assert(r.ok);
+        assertClose(r.feet, 320 / 30.48, 0.005);
+      }],
+      ["Parse 3.2m to feet", () => {
+        const r = parseLengthFeet("3.2m");
+        assert(r.ok);
+        assertClose(r.feet, 3.2 / 0.3048, 0.005);
+      }],
+      ["Reject junk length input without throwing", () => {
+        const r = parseLengthFeet("abc!@#");
+        assertEqual(r.ok, false);
+      }],
+      ["Parse combined size 10'6 x 7", () => {
+        const r = parseSizeInput("10'6 x 7", "sqft");
+        assert(r.ok);
+        assertClose(r.length, 10.5, 0.001);
+        assertClose(r.height, 7, 0.001);
+      }],
+      ["Parse combined metric size 3200 x 2100mm", () => {
+        const r = parseSizeInput("3200 x 2100mm", "sqft");
+        assert(r.ok);
+        assertClose(r.length, 3200 / 304.8, 0.01);
+        assertClose(r.height, 2100 / 304.8, 0.01);
+      }],
+
+      // 11–18: Quantity, Rate, Amount, Formatting
+      ["Area math (sqft): 10.5 x 7 x 1 = 73.5", () => {
+        const q = computeItemQuantity({ unit: "sqft", dims: { length: 10.5, height: 7 }, nos: 1 });
+        assertEqual(q, 73.5);
+      }],
+      ["Running feet math (rft): 12.5 x 2 = 25", () => {
+        const q = computeItemQuantity({ unit: "rft", dims: { length: 12.5, height: 7 }, nos: 2 });
+        assertEqual(q, 25);
+      }],
+      ["Nos/Set/Lumpsum math ignores dims", () => {
+        assertEqual(computeItemQuantity({ unit: "nos", dims: { length: 10, height: 10 }, nos: 4 }), 4);
+        assertEqual(computeItemQuantity({ unit: "lumpsum", dims: { length: 9, height: 9 }, nos: 1 }), 1);
+      }],
+      ["Sqm math converts feet area cleanly", () => {
+        const q = computeItemQuantity({ unit: "sqm", dims: { length: 10, height: 10 }, nos: 1 });
+        assertClose(q, 9.29, 0.01);
+      }],
+      ["Spec rate adjustments round to whole rupees", () => {
+        const res = computeItemRate(
+          { rate: 1950, rateOverridden: false },
+          { defaultRate: 1950 },
+          { shutter: "Acrylic" },
+          [{ variable: "shutter", choices: [{ name: "Acrylic", rateAdjustPercent: 3, rateAdjustPerUnit: 0 }] }],
+          "standard"
+        );
+        assertEqual(res.effectiveRate, 2009);
+        assertEqual(Number.isInteger(res.effectiveRate), true);
+      }],
+      ["Manual rate override beats catalog rate", () => {
+        const res = computeItemRate(
+          { rate: 2500, rateOverridden: true },
+          { defaultRate: 1950 },
+          {},
+          [],
+          "premium"
+        );
+        assertEqual(res.effectiveRate, 2500);
+      }],
+      ["Indian digit grouping formatINR", () => {
+        assertEqual(formatINR(1234567), "₹12,34,567");
+        assertEqual(formatINR(950), "₹950");
+        assertEqual(formatINR(10000000), "₹1,00,00,000");
+      }],
+      ["Integer-paise rounding avoids float drift", () => {
+        assertEqual(roundRupee(0.1 + 0.2 + 99.7), 100);
+        assertEqual(computeItemAmount({ unit: "sqft", dims: { length: 10.5, height: 7 }, nos: 1, rate: 1950, discount: 0 }), 143325);
+      }],
+
+      // 19–24: Totals, Discount, GST, Alternatives, Lumpsum
+      ["ComputeTotals: subtotal + percent discount + 18% GST", () => {
+        const q = normalizeQuotation({
+          rooms: [{
+            id: "r1",
+            name: "Kitchen",
+            items: [{ unit: "nos", nos: 1, rate: 100000 }]
+          }],
+          adjustments: { discountType: "percent", discountValue: 10, gstEnabled: true, gstPercent: 18 }
+        });
+        const t = computeTotals(q);
+        assertEqual(t.subtotal, 100000);
+        assertEqual(t.discountAmount, 10000);
+        assertEqual(t.afterDiscount, 90000);
+        assertEqual(t.gstAmount, 16200);
+        assertEqual(t.grandTotal, 106200);
+      }],
+      ["ComputeTotals: fixed discount clamped to subtotal", () => {
+        const q = normalizeQuotation({
+          rooms: [{ id: "r1", name: "Room", items: [{ unit: "nos", nos: 1, rate: 5000 }] }],
+          adjustments: { discountType: "fixed", discountValue: 99999, gstEnabled: false }
+        });
+        const t = computeTotals(q);
+        assertEqual(t.discountAmount, 5000);
+        assertEqual(t.grandTotal, 0);
+      }],
+      ["ComputeTotals: extra charges added before GST", () => {
+        const q = normalizeQuotation({
+          rooms: [{ id: "r1", name: "Room", items: [{ unit: "nos", nos: 1, rate: 10000 }] }],
+          adjustments: {
+            discountType: "fixed",
+            discountValue: 0,
+            extraCharges: [{ label: "Transport", amount: 2000 }],
+            gstEnabled: true,
+            gstPercent: 18
+          }
+        });
+        const t = computeTotals(q);
+        assertEqual(t.extraChargesTotal, 2000);
+        assertEqual(t.gstAmount, 2160);
+        assertEqual(t.grandTotal, 14160);
+      }],
+      ["ComputeTotals: optional items excluded from grand total", () => {
+        const q = normalizeQuotation({
+          rooms: [{
+            id: "r1",
+            name: "Kitchen",
+            items: [
+              { unit: "nos", nos: 1, rate: 50000, isOptional: false },
+              { unit: "nos", nos: 1, rate: 15000, isOptional: true }
+            ]
+          }],
+          adjustments: { gstEnabled: false }
+        });
+        const t = computeTotals(q);
+        assertEqual(t.subtotal, 50000);
+        assertEqual(t.optionalTotal, 15000);
+      }],
+      ["ComputeTotals: alternative room excluded from grand total", () => {
+        const q = normalizeQuotation({
+          rooms: [
+            { id: "r1", name: "Kitchen Modular", items: [{ unit: "nos", nos: 1, rate: 200000 }] },
+            { id: "r2", name: "Kitchen Basic", isAlternative: true, items: [{ unit: "nos", nos: 1, rate: 120000 }] }
+          ],
+          adjustments: { gstEnabled: false }
+        });
+        const t = computeTotals(q);
+        assertEqual(t.subtotal, 200000);
+        assertEqual(t.alternativeTotal, 120000);
+        assertEqual(t.alternatives.length, 1);
+      }],
+      ["ComputeTotals: room lumpsum override replaces item sum", () => {
+        const q = normalizeQuotation({
+          rooms: [{
+            id: "r1",
+            name: "Kitchen",
+            lumpsumOverride: 150000,
+            items: [{ unit: "nos", nos: 1, rate: 99999 }]
+          }],
+          adjustments: { gstEnabled: false }
+        });
+        const t = computeTotals(q);
+        assertEqual(t.subtotal, 150000);
+        assertEqual(t.roomTotals.r1.itemSum, 99999);
+        assertEqual(t.roomTotals.r1.total, 150000);
+      }],
+
+      // 25–28: Indian Amount in Words
+      ["Amount in words: zero", () => {
+        assertEqual(amountInWordsINR(0), "Rupees Zero Only");
+      }],
+      ["Amount in words: lakh", () => {
+        assertEqual(
+          amountInWordsINR(1234567),
+          "Rupees Twelve Lakh Thirty Four Thousand Five Hundred Sixty Seven Only"
+        );
+      }],
+      ["Amount in words: crore", () => {
+        assertEqual(
+          amountInWordsINR(20500000),
+          "Rupees Two Crore Five Lakh Only"
+        );
+      }],
+      ["Amount in words: exact thousand", () => {
+        assertEqual(amountInWordsINR(45000), "Rupees Forty Five Thousand Only");
+      }],
+
+      // 29–35: Normalization, Migration & Security
+      ["normalizeQuotation handles null/broken input", () => {
+        const q = normalizeQuotation(null);
+        assertEqual(q.schemaVersion, SCHEMA_VERSION);
+        assert(Array.isArray(q.rooms));
+        assertEqual(q.totalsCache.grandTotal, 0);
+      }],
+      ["normalizeQuotation cleans NaN, negatives, invalid unit", () => {
+        const q = normalizeQuotation({
+          rooms: [{
+            name: "Kitchen",
+            items: [{ title: "Base", unit: "bogus", dims: { length: NaN, height: -5 }, nos: -2, rate: "NaN" }]
+          }]
+        });
+        const it = q.rooms[0].items[0];
+        assertEqual(it.unit, "sqft");
+        assertEqual(it.dims.length, 0);
+        assertEqual(it.dims.height, 0);
+        assertEqual(it.nos, 0);
+        assertEqual(it.rate, 0);
+        assertEqual(it.amount, 0);
+      }],
+      ["normalizeQuotation regenerates duplicate IDs", () => {
+        const q = normalizeQuotation({
+          rooms: [
+            { id: "dup", name: "R1", items: [{ id: "i1", title: "A" }, { id: "i1", title: "B" }] },
+            { id: "dup", name: "R2", items: [{ id: "i1", title: "C" }] }
+          ]
+        });
+        assert(q.rooms[0].id !== q.rooms[1].id, "Room IDs must be unique");
+        const ids = [q.rooms[0].items[0].id, q.rooms[0].items[1].id, q.rooms[1].items[0].id];
+        assertEqual(new Set(ids).size, 3, "Item IDs must be unique");
+      }],
+      ["normalizeQuotation removes duplicate empty rooms", () => {
+        const q = normalizeQuotation({
+          rooms: [
+            { type: "kitchen", name: "Kitchen", items: [] },
+            { type: "kitchen", name: "Kitchen", items: [] }
+          ]
+        });
+        assertEqual(q.rooms.length, 1);
+      }],
+      ["Migration from v0 flat quotation shape", () => {
+        const q = normalizeQuotation({
+          clientName: "Ravi Sharma",
+          clientPhone: "9876543210",
+          gstPercent: 12,
+          discount: 5,
+          items: [{ title: "TV Unit", unit: "nos", nos: 1, rate: 40000 }]
+        });
+        assertEqual(q.schemaVersion, SCHEMA_VERSION);
+        assertEqual(q.client.name, "Ravi Sharma");
+        assertEqual(q.adjustments.gstPercent, 12);
+        assertEqual(q.rooms.length, 1);
+        assertEqual(q.rooms[0].items[0].title, "TV Unit");
+      }],
+      ["escapeHtml neutralizes script tags", () => {
+        const out = escapeHtml('<script>alert("x")<\/script>');
+        assert(!out.includes("<script>"));
+        assert(out.includes("&lt;script&gt;"));
+      }],
+      ["Idempotent default room creation", () => {
+        const q1 = ensureDefaultRoom({ rooms: [] });
+        assertEqual(q1.rooms.length, 1);
+        const q2 = ensureDefaultRoom(q1);
+        assertEqual(q2.rooms.length, 1);
+      }],
+
+      // 36–41: Concurrency, SaveQueue, Store Undo/Redo, Error Log
+      ["Double-click guard (withActionLock) blocks concurrent call", async () => {
+        let runs = 0;
+        const p1 = withActionLock("test_lock", async () => {
+          runs += 1;
+          await new Promise((r) => setTimeout(r, 30));
+          return "ok";
+        });
+        const p2 = withActionLock("test_lock", async () => {
+          runs += 1;
+          return "second";
+        });
+        const [r1, r2] = await Promise.all([p1, p2]);
+        assertEqual(runs, 1);
+        assertEqual(r1.skipped, false);
+        assertEqual(r2.skipped, true);
+      }],
+      ["SaveQueue serializes writes and coalesces to latest state", async () => {
+        const written = [];
+        const q = new SaveQueue(
+          async (val) => {
+            await new Promise((r) => setTimeout(r, 15));
+            written.push(val);
+          },
+          { debounceMs: 5 }
+        );
+        q.enqueue("v1");
+        q.enqueue("v2");
+        q.enqueue("v3");
+        await q.whenIdle();
+        assertEqual(written[written.length - 1], "v3");
+        assert(written.length <= 2, "Should coalesce burst writes");
+      }],
+      ["SaveQueue retries with backoff and succeeds", async () => {
+        let attempts = 0;
+        const q = new SaveQueue(
+          async () => {
+            attempts += 1;
+            if (attempts < 3) throw new Error("transient");
+          },
+          { debounceMs: 0, maxRetries: 3, baseRetryMs: 10 }
+        );
+        q.enqueue("payload");
+        await q.whenIdle();
+        assertEqual(attempts, 3);
+      }],
+      ["Store undo and redo restore exact quotation state", async () => {
+        const store = createQuoteStore({
+          debounceMs: 5000,
+          getQuotation: async () => null,
+          saveQuotation: async (q) => ({ ok: true, quote: q, sizeBytes: 100 })
+        });
+        store.load({ rooms: [{ id: "r1", name: "Kitchen", items: [] }] });
+        store.mutate((d) => { d.rooms[0].name = "Modular Kitchen"; });
+        assertEqual(store.getQuote().rooms[0].name, "Modular Kitchen");
+        store.undo();
+        assertEqual(store.getQuote().rooms[0].name, "Kitchen");
+        store.redo();
+        assertEqual(store.getQuote().rooms[0].name, "Modular Kitchen");
+      }],
+      ["Rolling error log stores and clears entries", () => {
+        clearErrorLog();
+        logError("test", new Error("sample failure"));
+        const entries = getErrorLog();
+        assert(entries.length >= 1 && entries[0].message === "sample failure");
+        clearErrorLog();
+      }],
+
+      // 41–44: NDJSON Parser edge cases
+      ["NDJSON parser parses valid compact line", () => {
+        const r = parseNDJSONLine('{"c":"k_base","l":10.5,"h":2.75,"q":1}');
+        assert(r.ok && r.value.c === "k_base" && r.value.l === 10.5);
+      }],
+      ["NDJSON parser skips truncated / malformed line safely", () => {
+        const r = parseNDJSONLine('{"c":"k_base","l":10.');
+        assertEqual(r.ok, false);
+        assertEqual(r.skipped, true);
+      }],
+      ["NDJSON parser ignores markdown fences", () => {
+        const r = parseNDJSONLine("```json");
+        assertEqual(r.ok, false);
+        assertEqual(r.skipped, false);
+      }],
+      ["NDJSON parser handles trailing comma", () => {
+        const r = parseNDJSONLine('{"c":"k_wall","l":8,"h":2,"q":1},');
+        assert(r.ok && r.value.c === "k_wall");
+      }],
+
+      // 45–49: Catalog, Preview & Doc Size Regression Checks
+      ["renderDescription substitutes spec variables live", () => {
+        const out = renderDescription(
+          "- Carcass: {carcass}\n- Shutter: {shutter}",
+          { carcass: "HDHMR 18mm", shutter: "Acrylic" },
+          [
+            { variable: "carcass", choices: [{ name: "HDHMR 18mm", descriptionText: "18mm Action Tesa HDHMR" }] },
+            { variable: "shutter", choices: [{ name: "Acrylic", descriptionText: "1.5mm Acrylic" }] }
+          ]
+        );
+        assert(out.includes("18mm Action Tesa HDHMR") && out.includes("1.5mm Acrylic"));
+      }],
+      ["parseCatalogPaste imports CSV and Excel TSV rows", () => {
+        const csv = "Category,Room,Title,Unit,Rate,Tier,Description\nWoodwork,kitchen,Base Unit,sqft,1950,both,- 18mm BWP";
+        const parsed = parseCatalogPaste(csv);
+        assertEqual(parsed.length, 1);
+        assertEqual(parsed[0].title, "Base Unit");
+        assertEqual(parsed[0].defaultRate, 1950);
+        const tsv = "Accessories\tkitchen\tTandem\tnos\t5800\tmodular\t- Soft close";
+        assertEqual(parseCatalogPaste(tsv)[0].unit, "nos");
+      }],
+      ["buildWhatsAppSummary matches computeTotals grand total", () => {
+        const q = normalizeQuotation({
+          quoteNo: "QT-2026-0009",
+          client: { name: "Mehta Residence" },
+          rooms: [{ name: "Kitchen", items: [{ unit: "nos", nos: 1, rate: 100000 }] }],
+          adjustments: { gstEnabled: true, gstPercent: 18 }
+        });
+        const wa = buildWhatsAppSummary(q, { name: "Studio X", defaultValidityDays: 15 });
+        assert(wa.includes("Mehta Residence") && wa.includes("₹1,18,000"));
+      }],
+      ["getDocSizeBytes measures UTF-8 document size accurately", () => {
+        const bytes = getDocSizeBytes({ a: "x".repeat(1000) });
+        assert(bytes > 1000 && bytes < DOC_SIZE_WARN_BYTES);
+      }],
+      ["parseSizeInput handles 3D dimensions L x H x D", () => {
+        const r = parseSizeInput("8 x 7 x 2", "sqft");
+        assert(r.ok && r.length === 8 && r.height === 7 && r.depth === 2);
+      }],
+
+      // 50–59: Stage U1 Inline Math, Free Gifts, Margin & Audit Checks
+      ["Inline size math: 10'6 + 8' x 2.75 = 18.5 x 2.75", () => {
+        const r = parseSizeInput("10'6 + 8' x 2.75", "sqft");
+        assert(r.ok);
+        assertClose(r.length, 18.5, 0.001);
+        assertClose(r.height, 2.75, 0.001);
+      }],
+      ["Inline size math: 12 + 8 - 3 x 7 = 17 x 7", () => {
+        const r = parseSizeInput("12 + 8 - 3 x 7", "sqft");
+        assert(r.ok);
+        assertClose(r.length, 17, 0.001);
+        assertClose(r.height, 7, 0.001);
+      }],
+      ["Inline metric size math: 3200 + 1800 x 2100mm", () => {
+        const r = parseSizeInput("3200 + 1800 x 2100mm", "sqft");
+        assert(r.ok);
+        assertClose(r.length, 5000 / 304.8, 0.01);
+        assertClose(r.height, 2100 / 304.8, 0.01);
+      }],
+      ["Inline size math rejects negative result safely", () => {
+        const r = parseLengthExpression("5 - 10");
+        assertEqual(r.ok, false);
+      }],
+      ["Free Gifts room & Big Savings match Rohit Sir Excel math", () => {
+        const q = normalizeQuotation({
+          rooms: [
+            { name: "Modular Kitchen", items: [{ unit: "nos", nos: 1, rate: 254807 }] },
+            { name: "Civil Work", items: [{ unit: "lumpsum", nos: 1, rate: 46500 }] },
+            { name: "Free Gifts", isFreeGift: true, items: [{ unit: "nos", nos: 1, rate: 28250 }] }
+          ],
+          adjustments: { discountType: "percent", discountValue: 10, gstEnabled: false }
+        });
+        const t = computeTotals(q);
+        assertEqual(t.grossWithGifts, 329557);
+        assertEqual(t.freeGiftsTotal, 28250);
+        assertEqual(t.subtotal, 301307);
+        assertEqual(t.discountAmount, 30131);
+        assertEqual(t.grandTotal, 271176);
+        assertEqual(t.totalSavings, 58381);
+      }],
+      ["computeProfitSummary computes net margin % and ₹/sqft", () => {
+        const q = normalizeQuotation({
+          client: { carpetAreaSqft: 1000 },
+          rooms: [{
+            name: "Kitchen",
+            items: [{ unit: "sqft", dims: { length: 10, height: 10 }, nos: 1, rate: 2000, costRate: 1400 }]
+          }],
+          adjustments: { gstEnabled: false }
+        });
+        const p = computeProfitSummary(q);
+        assertEqual(p.hasCostData, true);
+        assertEqual(p.totalCost, 140000);
+        assertEqual(p.netProfit, 60000);
+        assertEqual(p.marginPercent, 30);
+        assertEqual(p.perSqftRate, 200);
+      }],
+      ["auditQuotation flags ₹0 rate and 0 qty items", () => {
+        const q = normalizeQuotation({
+          rooms: [{
+            name: "Kitchen",
+            items: [
+              { title: "Base Unit", unit: "sqft", dims: { length: 0, height: 0 }, nos: 1, rate: 1800 },
+              { title: "Custom", unit: "nos", nos: 1, rate: 0 }
+            ]
+          }]
+        });
+        const a = auditQuotation(q);
+        assertEqual(a.ok, false);
+        assert(a.warnings.some((w) => w.kind === "zero_qty"));
+        assert(a.warnings.some((w) => w.kind === "zero_rate"));
+      }],
+      ["auditQuotation flags unverified AI items", () => {
+        const q = normalizeQuotation({
+          rooms: [{
+            name: "Living",
+            items: [{ title: "TV Unit", unit: "nos", nos: 1, rate: 30000, needsVerify: true }]
+          }]
+        });
+        const a = auditQuotation(q);
+        assertEqual(a.ok, false);
+        assert(a.warnings.some((w) => w.kind === "needs_verify"));
+      }],
+      ["auditQuotation flags payment schedule not totaling 100%", () => {
+        const q = normalizeQuotation({
+          rooms: [{ name: "Kitchen", items: [{ unit: "nos", nos: 1, rate: 50000 }] }],
+          paymentSchedule: [{ label: "Booking", percent: 40 }, { label: "Delivery", percent: 50 }]
+        });
+        const a = auditQuotation(q);
+        assertEqual(a.ok, false);
+        assert(a.warnings.some((w) => w.kind === "payment_schedule"));
+      }],
+      ["auditQuotation passes clean quotation with 100% payment schedule", () => {
+        const q = normalizeQuotation({
+          rooms: [{ name: "Kitchen", items: [{ unit: "nos", nos: 1, rate: 50000 }] }],
+          paymentSchedule: [{ label: "Booking", percent: 50 }, { label: "Handover", percent: 50 }]
+        });
+        const a = auditQuotation(q);
+        assertEqual(a.ok, true);
+        assertEqual(a.warnings.length, 0);
+      }],
+
+      // 60: 1,000-quote fuzzer
+      ["Fuzz test: 1,000 random quotes (never NaN, subtotals match grand total)", () => {
+        const units = ["sqft", "rft", "nos", "lumpsum", "sqm", "set"];
+        for (let i = 0; i < 1000; i++) {
+          const roomCount = (i % 5) + 1;
+          const rooms = [];
+          for (let r = 0; r < roomCount; r++) {
+            const itemCount = (i + r) % 6;
+            const items = [];
+            for (let k = 0; k < itemCount; k++) {
+              items.push({
+                title: `Item ${k}`,
+                unit: units[(i + r + k) % units.length],
+                dims: {
+                  length: ((i * 7 + k * 3) % 25) + 0.5,
+                  height: ((i * 5 + r * 2) % 10) + 1
+                },
+                nos: ((i + k) % 4) + 1,
+                rate: ((i * 13 + k * 197) % 5000) + 100,
+                discount: (k % 3 === 0) ? 250 : 0,
+                isOptional: k === 4
+              });
+            }
+            rooms.push({
+              name: `Room ${r}`,
+              isAlternative: r === 4,
+              lumpsumOverride: (i % 17 === 0 && r === 0) ? 75000 : null,
+              items
+            });
+          }
+
+          const quote = normalizeQuotation({
+            rooms,
+            adjustments: {
+              discountType: i % 2 === 0 ? "percent" : "fixed",
+              discountValue: i % 2 === 0 ? (i % 20) : (i % 10000),
+              gstEnabled: i % 3 !== 0,
+              gstPercent: 18,
+              extraCharges: i % 4 === 0 ? [{ label: "Delivery", amount: 1500 }] : []
+            }
+          });
+
+          const t = computeTotals(quote);
+          assert(Number.isFinite(t.subtotal) && t.subtotal >= 0, "subtotal finite");
+          assert(Number.isFinite(t.grandTotal) && t.grandTotal >= 0, "grandTotal finite");
+
+          // Verify included room totals sum exactly to subtotal
+          const sumIncludedRooms = quote.rooms
+            .filter((rm) => !rm.isAlternative && rm.includeInTotal !== false)
+            .reduce((acc, rm) => acc + t.roomTotals[rm.id].total, 0);
+          assertEqual(sumIncludedRooms, t.subtotal, `Quote ${i} room sum mismatch`);
+        }
+      }]
+    ];
+
+    async function runSelfTests() {
+      const container = document.getElementById("test-results");
+      const summaryPill = document.getElementById("summary-pill");
+      if (container) container.innerHTML = "";
+
+      const started = performance.now();
+      let passed = 0;
+      let failed = 0;
+      const results = [];
+
+      for (const [name, fn] of TESTS) {
+        const t0 = performance.now();
+        try {
+          await fn();
+          passed += 1;
+          results.push({ name, ok: true, detail: `${Math.round(performance.now() - t0)} ms` });
+        } catch (err) {
+          failed += 1;
+          results.push({ name, ok: false, detail: err?.message || "Failed" });
+        }
+      }
+
+      const elapsed = Math.round(performance.now() - started);
+
+      if (container) {
+        container.innerHTML = results
+          .map(
+            (r) => `
+            <div class="test-row">
+              <span class="badge ${r.ok ? "badge-pass" : "badge-fail"}">${r.ok ? "PASS" : "FAIL"}</span>
+              <span class="test-name" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</span>
+              <span class="test-detail" title="${escapeHtml(r.detail)}">${escapeHtml(r.detail)}</span>
+            </div>`
+          )
+          .join("");
+      }
+
+      if (summaryPill) {
+        summaryPill.classList.remove("is-ok", "is-err", "is-warn");
+        summaryPill.classList.add(failed === 0 ? "is-ok" : "is-err");
+        summaryPill.textContent = `${passed}/${TESTS.length} passed (${elapsed} ms)`;
+      }
+
+      return { total: TESTS.length, passed, failed, elapsedMs: elapsed, results };
+    }
+
+    window.runSelfTests = runSelfTests;
+    document.getElementById("btn-rerun")?.addEventListener("click", runSelfTests);
+    runSelfTests();
+  </script>
+</body>
+</html>
